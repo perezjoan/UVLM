@@ -1,6 +1,52 @@
 UVLM — Version History
 ======================
 
+v4.3.0 (November 2026)
+--------------------------------------
+  Behaviour changes in how answers are read. Bare answers ("yes", "no", "3")
+  are parsed exactly as in 4.2.0; answers that 4.2.0 turned into a wrong value
+  are now right or NA. Found by testing UVLM inside a downstream
+  application (November 2026).
+  - Changed: parsers. A value is parsed only where the answer states it.
+    parse_boolean: "Yes, a van is being unloaded" was 0 (it holds an "n"), is
+    now 1; "A truck is present", "Unknown", "10" were 0, are now NA.
+    parse_numeric: "2-3" was -3, "2 out of 4" was 4, the last bullet of a
+    list passed for the answer; now NA, 2, NA. Reasoning traces: the ANSWER
+    line wherever it is (two that disagree give NA); a trace with no ANSWER
+    line is no longer parsed as a whole.
+  - Changed: compute_consensus. The result no longer depends on the order of
+    the runs; the value returned is one a run gave (2, 3, 3 with a 50 percent
+    tolerance gave 2.67, now 3); a tie goes to the smaller value and is
+    reported as no consensus; "None" and "N/A" are answers, not missing.
+    New: rests_on_cut().
+  - Changed: <col>_truncated means "reached the token budget WITHOUT ending".
+    run_inference records model_ctx["last_generation"] (tokens, ended) and
+    check_truncation takes an optional `ended`. At max_new_tokens=2 every
+    complete one-digit answer used to be flagged. With consensus, the flag
+    says whether the value kept needs a cut run, and <col>_raw /
+    <col>_reasoning keep the text of a run that gave the value kept (it was
+    always the first run, and the flag came from the last run).
+  - Fixed: run_batch reads its own CSV with keep_default_na=False: a category
+    answer "None", "N/A" or "null" was read back as empty and asked again at
+    every rerun.
+  - Fixed: in reasoning mode run_batch never added the reasoning directive
+    (true in every tag from v3.2.0 to v4.2.0). It is now appended, unless the
+    prompt already asks for an ANSWER line (the notebooks pass it as FORMAT:
+    unchanged for them). New helper: prompts.with_reasoning_directive().
+  - New: run_batch counts failed calls and reports them at the end; when
+    every call fails on the first images (stop_after_failed_images=2), it
+    stops with a RuntimeError after saving the CSV. None disables the stop.
+    The "upgrading schema" lines are no longer printed for a fresh run.
+  - New: load_model accepts device_map as a dict (e.g. {"": 0}); until 4.2.0
+    a dict fell through with no device map and an FP16 model stayed on the
+    CPU without a word. Any other unknown value is now refused. Fixed:
+    "cuda0" now moves an unquantized Qwen2.5-VL to the GPU.
+  - Fixed: load_model's signature used the "int | None" notation, which needs
+    Python 3.10 at import time although the package declares Python >= 3.9.
+  - Repository: the ignore file was named "gitignore" (no leading dot) and
+    never applied; renamed to .gitignore, and the compiled uvlm/__pycache__
+    files it should have kept out are no longer tracked.
+
 v4.2.0 (September 2026)
 --------------------------------------   
   - Changed: decoding is now GREEDY by default. run_inference and run_batch

@@ -1,7 +1,7 @@
 # UVLM: Unified Vision-Language Model Loader
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v4.2.0-brightgreen)](https://github.com/perezjoan/UVLM/releases)
+[![Version](https://img.shields.io/badge/Version-v4.3.0-brightgreen)](https://github.com/perezjoan/UVLM/releases)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21975878.svg)](https://doi.org/10.5281/zenodo.21975878)
 [![pip installable](https://img.shields.io/badge/pip-installable-blue.svg)](https://github.com/perezjoan/UVLM)
 [![Colab Compatible](https://img.shields.io/badge/Google%20Colab-Compatible-yellow.svg)](https://colab.research.google.com/)
@@ -45,6 +45,8 @@ Open the Colab notebook — it installs UVLM automatically:
 ```bash
 pip install git+https://github.com/perezjoan/UVLM.git
 ```
+
+> ⚠️ **Behavior change in v4.3.0**: answers are parsed only where they **state** a value; anything else is `NA`. Bare answers are parsed as before, but a yes with a sentence ("Yes, a van is being unloaded", 0 in 4.2.0) is now 1, and ranges, lists and essays ("2-3" was -3) are now `NA`. Consensus no longer depends on the order of the runs and returns a value a run gave; `_truncated` now means "reached the budget without ending". Results computed with 4.2.0 can change when re-parsed: see `VERSIONS.txt`.
 
 > ⚠️ **Behavior change in v4.2.0**: decoding is **greedy by default** (`do_sample=False`) in `run_inference` and `run_batch`, so a default call is reproducible. Previous versions sampled by default (`temperature=0.3`, `top_p=0.9`). Pass `do_sample=True` (and a `seed`) to reproduce the old behavior.
 
@@ -197,9 +199,9 @@ UVLM is organized as a modular Python package with interactive notebook interfac
 
 | Type | Description | Parser |
 |------|-------------|--------|
-| `numeric` | Integer/float extraction | Extracts last number via regex |
+| `numeric` | Integer/float extraction | The number the answer states: a bare number, the only number of a short answer, or a final statement (`Answer: 3`); otherwise `NA` |
 | `category` | Classification labels | Strips common prefixes, returns cleaned text |
-| `boolean` | Yes/no answers | Normalizes to 1/0 |
+| `boolean` | Yes/no answers | A stated yes/no (bare, opening the answer, or `the answer is yes`), normalized to 1/0; otherwise `NA` |
 | `text` | Free-form responses | Returns cleaned text |
 
 ---
@@ -242,20 +244,20 @@ Full mechanism tables and a worked example: see the [complete documentation](UVL
 
 ### Consensus Validation
 
-Run each task 2–5 times per image, with majority voting to determine the final answer. NA values from failed parses are filtered before voting. Agreement ratio tracks reliability across all runs.
+Run each task 2–5 times per image, with majority voting to determine the final answer. NA values from failed parses are filtered before voting. Agreement ratio tracks reliability across all runs. Since v4.3.0 the result does not depend on the order of the runs, the value kept is one a run gave (also with a numeric tolerance), and a tie is reported as no consensus.
 
 ### Reasoning Support
 
 UVLM supports two approaches to chain-of-thought reasoning:
 
 - **User-defined**: Write task prompts that request step-by-step explanations and use the max-token slider (up to 1,500) to provide adequate generation budget. This gives full control over reasoning structure.
-- **Built-in reference mode**: Enable per-task to trigger a standardized CoT template. The token budget is automatically set to 1,024. Primarily intended for benchmarking — in practice, users are encouraged to design their own reasoning prompts tailored to their specific tasks.
+- **Built-in reference mode**: Enable per-task to trigger a standardized CoT template (since v4.3.0 `run_batch` appends it itself unless the prompt already asks for an `ANSWER:` line). The token budget is automatically set to 1,024. Primarily intended for benchmarking — in practice, users are encouraged to design their own reasoning prompts tailored to their specific tasks.
 
 Both approaches store the reasoning trace in a dedicated `{column}_reasoning` CSV column for inspection.
 
 ### Truncation Detection
 
-After every inference call, the exact number of generated tokens (counted directly from the model output tensor) is compared against the token limit. Truncated responses are flagged in per-task `{column}_truncated` CSV columns and trigger console warnings, allowing users to identify insufficient token budgets without post-hoc analysis.
+After every inference call, the exact number of generated tokens (counted directly from the model output tensor) is compared against the token limit; since v4.3.0 a response is flagged only when it reached the limit **without ending** (a complete answer that just fits is not flagged). Truncated responses are flagged in per-task `{column}_truncated` CSV columns and trigger console warnings, allowing users to identify insufficient token budgets without post-hoc analysis.
 
 ### Resume-Safe Batch Processing
 
@@ -292,6 +294,9 @@ UVLM/
 │   ├── prompts.py                          # Prompt templates
 │   ├── registry.py                         # Model registry
 │   └── utils.py                            # Utilities
+├── tests/
+│   ├── test_offline_v430.py                # Offline checks (no model): python tests/test_offline_v430.py
+│   └── campaign_v430.py                    # GPU campaign on a folder of pictures
 ├── notebooks/
 │   ├── UVLM_colab.ipynb                    # Google Colab interface
 │   └── UVLM_local.ipynb                    # Local Jupyter interface

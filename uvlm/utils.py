@@ -32,9 +32,15 @@ def set_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
-def check_truncation(generated_tokens: int, max_tokens: int) -> tuple:
-    """Return (is_truncated: bool, token_count: int)."""
-    return generated_tokens >= max_tokens, generated_tokens
+def check_truncation(generated_tokens: int, max_tokens: int, ended=None) -> tuple:
+    """Return (is_truncated: bool, token_count: int).
+
+    Truncated means: the answer reached the token budget WITHOUT ending. The count includes the end token, so a
+    complete answer that just fits the budget reaches it too; `ended` (from run_inference, stored in
+    model_ctx["last_generation"]["ended"]) tells the two apart. With ended=None (unknown, as in 4.2.0) the
+    budget alone decides."""
+    reached = generated_tokens >= max_tokens
+    return (reached and not ended) if ended is not None else reached, generated_tokens
 
 
 def get_hf_token(token=None):

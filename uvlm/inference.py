@@ -9,6 +9,33 @@ def _move_inputs_to_model_if_needed(inputs: dict, model_ctx: dict) -> dict:
     return {k: (v.to(main_device) if torch.is_tensor(v) else v) for k, v in inputs.items()}
 
 
+def _end_ids(model, processor):
+    """Every token id that ends a generation for this model: the generation config's eos ids and the
+    tokenizer's eos id."""
+    ids = set()
+    for src in (getattr(model, "generation_config", None), getattr(model, "config", None)):
+        eos = getattr(src, "eos_token_id", None) if src is not None else None
+        if isinstance(eos, int):
+            ids.add(eos)
+        elif isinstance(eos, (list, tuple, set)):
+            ids.update(int(e) for e in eos if e is not None)
+    tok = getattr(processor, "tokenizer", processor)
+    eos = getattr(tok, "eos_token_id", None)
+    if isinstance(eos, int):
+        ids.add(eos)
+    return ids
+
+
+def _note_generation(model_ctx, generated_ids, max_new_tokens):
+    """Record, in model_ctx["last_generation"], how many tokens the call produced and whether it ended on its
+    own (an end token, or fewer tokens than the budget) rather than at the budget. check_truncation uses it."""
+    ids = [int(t) for t in generated_ids]
+    ended = len(ids) < int(max_new_tokens) or (
+        bool(ids) and ids[-1] in _end_ids(model_ctx["model"], model_ctx["processor"]))
+    model_ctx["last_generation"] = {"tokens": len(ids), "ended": ended, "max_new_tokens": int(max_new_tokens)}
+    return ended
+
+
 def run_inference(
     image_path: str,
     prompt: str,
@@ -26,7 +53,12 @@ def run_inference(
 
     Returns:
         (raw_response: str, generated_token_count: int)
+
+    Since 4.3.0 the call also records model_ctx["last_generation"] = {"tokens", "ended", "max_new_tokens"}:
+    "ended" is True when the model stopped on its own (end token, or fewer tokens than the budget), False when
+    the budget cut it. The return value is unchanged.
     """
+    model_ctx.pop("last_generation", None)
     import requests
     from io import BytesIO
     from PIL import Image
@@ -78,6 +110,7 @@ def run_inference(
         )
 
         generated_token_count = len(output[0]) - len(inputs["input_ids"][0])
+        _note_generation(model_ctx, output[0][len(inputs["input_ids"][0]):], max_new_tokens)
 
         raw = processor.decode(output[0], skip_special_tokens=True).strip()
 
@@ -151,6 +184,7 @@ def run_inference(
         input_len = inputs["input_ids"].shape[1]
         generated_ids = output[0][input_len:]
         generated_token_count = len(generated_ids)
+        _note_generation(model_ctx, generated_ids, max_new_tokens)
 
         raw = processor.decode(generated_ids, skip_special_tokens=True).strip()
 
@@ -217,6 +251,7 @@ def run_inference(
         ]
 
         generated_token_count = len(generated_ids_trimmed[0])
+        _note_generation(model_ctx, generated_ids_trimmed[0], max_new_tokens)
 
         raw = processor.batch_decode(
             generated_ids_trimmed,

@@ -6,7 +6,7 @@
 
 UVLM is distributed as a Python package (`uvlm/`) installable from GitHub, with two interactive notebook interfaces: a Google Colab notebook for zero-install cloud access and a local Jupyter notebook for researchers with their own GPU hardware.
 
-**Current version**: v4.1.0  
+**Current version**: v4.3.0  
 **License**: Apache License 2.0  
 **Repository**: https://github.com/perezjoan/UVLM  
 **Paper**: Perez, J., Fusco, G. (2026). UVLM: A Unified Vision-Language Model Loader for Reproducible Multimodal Benchmarking. *Software, 5(3), 30, 20p.*. https://www.mdpi.com/2674-113X/5/3/30
@@ -350,10 +350,11 @@ When advanced reasoning is enabled for a task, the format field is automatically
 
 1. Collect all parsed values from all runs (all runs are equal peers — no run is treated as primary)
 2. Filter out NA values (runs where the parser failed to extract a valid answer)
-3. Apply majority voting over remaining valid values:
-   - For `numeric` with tolerance > 0: group values within the specified percentage of each other; tolerance is percentage-based (e.g., 10% means values within 10% of each other are equivalent)
-   - For all other cases: exact match via `Counter.most_common(1)`
-4. Compute agreement ratio = count(most_common) / total_runs (including failed runs)
+3. Apply majority voting over remaining valid values (since v4.3.0 the result does not depend on the order of the runs):
+   - For `numeric` with tolerance > 0: two values count as the same when they differ by at most the tolerance share of the larger one; the value kept is the one whose group is largest, and it is always a value a run gave (2, 3, 3 with a 50% tolerance gives 3; versions up to 4.2.0 returned the group mean, 2.67)
+   - For all other cases: exact match, the most frequent value
+   - A tie goes to the smaller number, or to the first word in alphabetical order, and is reported as no consensus
+4. Compute agreement ratio = count(values agreeing with the one kept) / total_runs (including failed runs)
 5. Consensus reached if agreement_ratio > 0.5
 
 **Output columns**: `{col}_consensus` (YES/NO), `{col}_agreement` (ratio), `{col}_runs` (JSON list of all values)
@@ -366,7 +367,9 @@ result = compute_consensus(parsed_values, task_type, numeric_tolerance=0.0)
 #           "agreement_ratio": float, "all_values": list}
 ```
 
-**NA filtering**: The `is_na_value()` helper recognizes "NA", "N/A", "NAN", "NONE", "NULL", empty strings, and `None`. This ensures that parsing failures do not interfere with the voting process, while the agreement ratio is still computed over all runs to preserve the reliability metric.
+**NA filtering**: only "NA", an empty string and `None` are missing (since v4.3.0; earlier versions also dropped "N/A", "NONE" and "NULL", which are real answers of a category). Parsing failures do not vote, while the agreement ratio is still computed over all runs to preserve the reliability metric.
+
+**Cut runs** (v4.3.0): `rests_on_cut(parsed_values, cut_flags, task_type, numeric_tolerance)` says whether the value kept needs a run that was cut at the token limit, i.e. whether the complete runs alone would give another value or no majority. `run_batch` uses it for `{col}_truncated`, and `{col}_raw` / `{col}_reasoning` keep the text of a run that gave the value kept.
 
 ### 3.5 Reasoning Support
 
@@ -376,7 +379,7 @@ UVLM supports two approaches to multi-step visual reasoning:
 
 **Built-in advanced reasoning mode** (reference implementation): A per-task checkbox enables a standardized CoT template, primarily intended for benchmarking. When enabled:
 
-- The format field is automatically replaced with a structured CoT directive:
+- The format field is automatically replaced with a structured CoT directive (since v4.3.0 `run_batch` also appends it to the prompt itself, through `prompts.with_reasoning_directive()`, unless the prompt already asks for an `ANSWER:` line; versions up to 4.2.0 relied on the notebook alone):
 
 ```python
 ADVANCED_REASONING_FORMATS = {
@@ -390,9 +393,8 @@ ADVANCED_REASONING_FORMATS = {
 ```
 
 - Max tokens is automatically overridden to `ADVANCED_REASONING_MAX_TOKENS = 1024` to accommodate the reasoning trace
-- The response parser (`parse_advanced_reasoning_response()`) scans the **last 5 lines** of output for `ANSWER:` pattern (case-insensitive regex)
-- If found: extracts the value and applies the standard type-specific parser
-- If not found: **graceful fallback** to standard parsing on the full response
+- The response parser (`parse_advanced_reasoning_response()`) reads the line that starts with `ANSWER:`, wherever it is (two such lines that give different values give NA; one without a value, such as the directive repeated, is ignored); failing that, an `ANSWER:` inside one of the last 5 lines
+- With no `ANSWER:` at all (v4.3.0): one short line is read as a plain answer; otherwise only a last line that is a bare value or a final statement is read, and a category trace gives NA. Versions up to 4.2.0 parsed the whole trace, so a trace cut inside a numbered list returned its last bullet
 - Reasoning trace stored in `{col}_reasoning` CSV column (full text, not truncated)
 
 In practice, users are encouraged to design their own reasoning prompts tailored to their specific tasks rather than relying on the built-in mode, which applies a generic template across all task types.
@@ -406,8 +408,10 @@ In practice, users are encouraged to design their own reasoning prompts tailored
 ```python
 from uvlm.utils import check_truncation
 
-is_truncated, token_count = check_truncation(generated_tokens, max_tokens)
+is_truncated, token_count = check_truncation(generated_tokens, max_tokens, ended=None)
 ```
+
+Since v4.3.0, truncated means **reached the limit without ending**. The count includes the end token, so a complete answer that just fits the limit reaches it too: at `max_new_tokens=2` every one-digit answer used to be flagged. `run_inference()` now records `model_ctx["last_generation"] = {"tokens", "ended", "max_new_tokens"}`, where `ended` is True when the model stopped on its own (end token, or fewer tokens than the limit), and `run_batch` passes it to `check_truncation`. With `ended=None` the limit alone decides, as before.
 
 This approach avoids re-tokenizing the cleaned response text, which would produce inaccurate counts for LLaVA models where the raw response may still contain prompt fragments after string-based cleaning.
 
@@ -416,19 +420,31 @@ This approach avoids re-tokenizing the cleaned response text, which would produc
 **Output**:
 
 - CSV column `{col}_truncated` for every task (YES/NO)
-- Console alarm: `{col}: TRUNCATION DETECTED — response used {token_count}/{max_tokens} tokens. Increase max_tokens!`
+- Console alarm: `{col}: TRUNCATION DETECTED: the response reached {max_tokens} tokens without ending. Increase max_tokens!`
+- With consensus, the flag says whether the value kept needs a cut run (see 3.4)
 
 This allows users to identify token budget issues across their specific prompt, task, and model combination.
 
 ### 3.7 Response Parsing
 
-All parsing functions in `uvlm/parsers.py` return `"NA"` on failure:
+All parsing functions in `uvlm/parsers.py` return `"NA"` on failure. Since v4.3.0 one rule applies: a value is parsed only where the answer **states** it; anything else is `"NA"`, because a wrong value is worse than NA. Bare answers ("yes", "no", "3") are parsed exactly as before.
+
+| Answer | 4.2.0 | 4.3.0 |
+|---|---|---|
+| `Yes, a van is being unloaded` | 0 (the text holds an "n") | 1 |
+| `A truck is present` | 0 | NA |
+| `2-3` | -3 | NA |
+| `2 out of 4` | 4 | 2 |
+| `There are 3 vehicles: 2 cars and 1 truck` | 1 | NA |
+| `2 cars and 1 truck, so 3.` | 3 | 3 |
+| a numbered list cut at the token limit | the last bullet | NA |
 
 ```python
 def parse_numeric(raw):
-    """Extract the LAST number from the response."""
-    numbers = re.findall(r"-?\d+(?:\.\d+)?", raw)
-    return numbers[-1] if numbers else "NA"
+    """The number the answer states: a bare number; the only number of a short answer when it opens it or
+    follows "there are", "I count", "it is"; or a final statement ("Answer: 3", "Total: 3", "so 3"), with its
+    scale ("2 out of 4") and asides in brackets. Not parsed: several numbers with no final statement, ranges,
+    choices, bounds ("more than 5"), list items, names such as "3-wheeler", shares such as "1/3 of the road"."""
 
 def parse_category(raw):
     """Strip common prefixes, return cleaned text."""
@@ -438,10 +454,9 @@ def parse_category(raw):
     # Strips trailing periods
 
 def parse_boolean(raw):
-    """Normalize to 1/0."""
-    # Positive: yes, true, y, 1, correct, present, visible, exists, found, detected
-    # Negative: no, false, n, 0, incorrect, absent, not visible, none, cannot, don't
-    # Checks negatives FIRST (handles "not present" before matching "present")
+    """1/0 for a stated yes/no: a bare yes, no, true, false, y, n, 1 or 0; an answer that opens with yes or no
+    followed by punctuation ("Yes, a van..."); "the answer is yes" (also as JSON); a close such as ", so yes."
+    NA for a description ("A van is visible", "No vehicle is loading"), both words, or a declined answer."""
 
 def parse_text(raw):
     """Return cleaned text with whitespace normalization."""
@@ -468,7 +483,9 @@ for c in missing_cols:
     df[c] = "NA"
 ```
 
-**Resume logic**: For each image, checks if a task column already has a non-empty, non-NA, non-ERROR value. If so, skips that task for that image.
+**Resume logic**: For each image, checks if a task column already has a non-empty, non-NA, non-ERROR value. If so, skips that task for that image. Since v4.3.0 the CSV is read back with `keep_default_na=False`, so an answer such as "None" or "N/A" is kept as written instead of being asked again at every rerun.
+
+**Failed calls** (v4.3.0): a failed call is written as `ERROR: ...` (asked again at the next run), counted, and reported at the end. When every call fails on the first `stop_after_failed_images` images (default 2), `run_batch` saves the CSV and stops with a `RuntimeError`; `None` disables the stop.
 
 ### 3.9 Reproducibility
 
@@ -500,11 +517,14 @@ The `uvlm/utils.py` module provides environment-aware utilities:
 | v2.0 | Multi-task prompt builder, batch execution engine |
 | v2.1 | Consensus validation feature |
 | v2.2 | Advanced reasoning (chain-of-thought) support |
-| v2.2.1 | NA value filtering fix in consensus voting; `is_na_value()` helper ensures parsing failures do not influence majority vote |
+| v2.2.1 | NA value filtering fix in consensus voting; `is_na_value()` helper (replaced in v4.3.0 by `is_na()`, which treats only "NA" and empty answers as missing) ensures parsing failures do not influence majority vote |
 | v2.2.2 | Truncation detection on all tasks using exact generated token count from model output (`{col}_truncated` column + console alarm); advanced reasoning auto-overrides to `ADVANCED_REASONING_MAX_TOKENS = 1024`; max tokens slider range extended to 1500 for user-defined reasoning; consensus runs extended to 2–5; reasoning column no longer truncated; UTF-8 encoding fix; pre-configured benchmark notebooks with dynamic output filenames |
 | v3.0.0 | Refactored monolithic Colab notebook into pip-installable Python package (`uvlm/`) with 8 modules; added local Jupyter notebook interface; eliminated all global state (model_ctx dict pattern); added programmatic API for script usage; added pyproject.toml for GitHub-based pip install; added environment detection and unified HF token retrieval; no behavioral changes to inference, parsing, or consensus logic |
 | v4.0.0–v4.0.1 | Migration to transformers 5; three new families (Qwen3-VL, InternVL3.5, Gemma 4) through the unified `AutoModelForImageTextToText` path with `apply_chat_template` tokenization; registry expanded to 24 checkpoints across 5 families |
 | v4.1.0 | **Vision budgets**: explicit, optional, per-family input-resolution control (`vision_budget` on `load_model`: presets low/medium/high or raw per-backend dicts), native preprocessing by default, resolved budget returned in `model_ctx` for manifests; previous implicit ~0.5 MP Qwen cap removed (reproduce with `"medium"`); notebooks restructured to two blocks (Apply is model-independent, Run resolves the loaded model and its output CSV at click time), Unload button plus automatic release on every load; fixed: 4-bit CPU-offload allowance scoped to Gemma 4 (overflowing Qwen/InternVL loads fail with the standard memory error instead of a meta-tensor crash), InternVL config aligned with its untied checkpoints (removes a per-load warning), LLaVA budgets applied at load time to both model config and processor. Tested matrix for this release: qwen3, internvl, gemma4; legacy backends (qwen, llava) functional, best-effort |
+| v4.1.1 | Vision-budget kwargs for internvl/gemma4 passed inside `processor_kwargs` (silences a transformers deprecation warning); no behavior change |
+| v4.2.0 | Greedy decoding by default in `run_inference` and `run_batch` (`do_sample=False`); notebooks' "Enable sampling" starts unticked |
+| v4.3.0 | **Answers parsed only where they state a value** (bare answers unchanged; wrong values from sentences, ranges and lists become right or NA); consensus independent of run order and always a value a run gave, ties reported; `{col}_truncated` = reached the limit without ending (`model_ctx["last_generation"]`), with consensus the flag and the kept text describe the value kept; CSV read back with `keep_default_na=False`; reasoning directive appended by `run_batch`; failed calls counted, systemic failure stops the run; `load_model` accepts a dict `device_map`, refuses unknown values, and "cuda0" now moves an unquantized Qwen2.5-VL to the GPU |
 
 ---
 

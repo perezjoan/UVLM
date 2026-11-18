@@ -1,4 +1,5 @@
 import time
+from typing import Optional
 
 from .registry import MODEL_CHOICES
 from .utils import is_colab, get_hf_token
@@ -95,19 +96,50 @@ def _resolve_vision_budget(vision_budget, backend):
 
 
 
+DEVICE_MAP_MODES = ("auto", "offload", "cuda0")
+
+
+def _device_map_kwargs(device_map, offload_folder=None):
+    """(from_pretrained kwargs, offload folder) for a device_map given as one of the strings "auto", "offload",
+    "cuda0", or as a dict such as {"": 0} (passed to transformers as it is).
+
+    Until 4.2.0 any other value fell through with no device map at all, without a word: a dict such as {"": 0}
+    left an FP16 model on the CPU. Since 4.3.0 a dict is accepted and any other value is refused."""
+    kwargs = {}
+    if isinstance(device_map, dict):
+        if not device_map:
+            raise ValueError("device_map: an empty dict places nothing; use {'': 0} for the first GPU")
+        kwargs["device_map"] = dict(device_map)
+    elif device_map == "auto":
+        kwargs["device_map"] = "auto"
+    elif device_map == "offload":
+        kwargs["device_map"] = "auto"
+        if offload_folder is None:
+            offload_folder = "/content/offload" if is_colab() else "./offload"
+        kwargs["offload_folder"] = offload_folder
+    elif device_map == "cuda0":
+        pass  # no device_map kwarg: loaded, then moved to cuda (quantized models land on the GPU by themselves)
+    else:
+        raise ValueError(f"device_map must be one of {DEVICE_MAP_MODES} or a dict such as {{'': 0}}; "
+                         f"got {device_map!r}")
+    return kwargs, offload_folder
+
+
 def load_model(
     model_name: str,
     precision: str = "4bit",
-    device_map: str = "auto",
+    device_map="auto",
     low_cpu_mem_usage: bool = True,
     hf_token=None,
     offload_folder=None,
     vision_budget=None,
-    qwen_min_pixels: int | None = None,
-    qwen_max_pixels: int | None = None,
+    qwen_min_pixels: Optional[int] = None,
+    qwen_max_pixels: Optional[int] = None,
 ) -> dict:
     """
     Load a VLM model and processor.
+
+    device_map: "auto", "offload", "cuda0", or (since 4.3.0) a dict passed to transformers, e.g. {"": 0}.
 
     Returns dict with keys:
         model, processor, model_id, backend, device_map_mode, main_device,
@@ -162,15 +194,7 @@ def load_model(
     elif precision == "8bit":
         quantization_config = BitsAndBytesConfig(load_in_8bit=True)
 
-    load_kwargs_common = {}
-    if device_map == "auto":
-        load_kwargs_common["device_map"] = "auto"
-    elif device_map == "offload":
-        load_kwargs_common["device_map"] = "auto"
-        if offload_folder is None:
-            offload_folder = "/content/offload" if is_colab() else "./offload"
-        load_kwargs_common["offload_folder"] = offload_folder
-    # cuda0: no device_map kwarg — model loaded to CPU then moved to cuda
+    load_kwargs_common, offload_folder = _device_map_kwargs(device_map, offload_folder)
 
     print(f"Loading {model_name} ({precision}) ...")
 
@@ -222,6 +246,8 @@ def load_model(
                 **load_kwargs_common,
                 **auth_kwargs,
             )
+            if device_map == "cuda0" and torch.cuda.is_available():
+                model = model.to("cuda")  # 4.2.0 left an unquantized Qwen2.5-VL on the CPU under "cuda0"
     elif backend in ("qwen3", "internvl", "gemma4"):
         # Both families load via the generic AutoModelForImageTextToText class.
         #   qwen3    : Qwen3-VL — keeps the Qwen min/max pixel budget;
